@@ -1,5 +1,6 @@
 """corpusnote package entry points."""
 
+from .capture import capture, ingest_text
 from .errors import (
     CorpusNoteError,
     MissingPage,
@@ -9,8 +10,8 @@ from .errors import (
 from .layout import open_corpus, resolve_page_path, slugify_project
 from .models import (
     Capture,
-    CompileResult,
     CompiledClaim,
+    CompileResult,
     Corpus,
     CorpusId,
     KnowledgeDigest,
@@ -22,20 +23,15 @@ from .models import (
     TopicClash,
     Verification,
 )
-from .capture import capture, ingest_text
-from .move import locate_workstream_corpora, move_project_pages, move_workstream_page
-from .pages import confirm_rule, propose_rule, read_page, write_page
-from .pack import assemble_pack
-from .state import (
-    compile_capture,
-    compile_claim,
-    deidentify_general_statement,
-    digest_compiled_state,
-    get_compiled_view,
-    infer_topic,
-    read_compiled_claims,
-    render_compiled_markdown,
+from .move import (
+    MigrationReport,
+    locate_workstream_corpora,
+    migrate_project,
+    move_project_pages,
+    move_workstream_page,
 )
+from .pack import assemble_pack
+from .pages import confirm_rule, propose_rule, read_page, write_page
 from .qmd_cli import (
     qmd_search,
     qmd_subprocess_env,
@@ -44,9 +40,33 @@ from .qmd_cli import (
     write_and_verify_index_config,
 )
 from .scrub import scrub_text
-from .search import FakeIndex, SearchIndex, get_search_index, search, set_search_index
+from .search import (
+    FakeIndex,
+    MarkdownScanIndex,
+    QmdSearchIndex,
+    SearchIndex,
+    get_search_index,
+    search,
+    set_search_index,
+)
+from .state import (
+    compile_capture,
+    compile_claim,
+    deidentify_general_statement,
+    digest_compiled_state,
+    get_compiled_view,
+    infer_topic,
+    read_compiled_claims,
+    rebuild_compiled_state,
+    render_compiled_markdown,
+)
 
 __all__ = [
+    "rebuild_compiled_state",
+    "MarkdownScanIndex",
+    "QmdSearchIndex",
+    "migrate_project",
+    "MigrationReport",
     "CorpusNoteError",
     "MissingPage",
     "RejectedWrite",

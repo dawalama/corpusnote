@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import hashlib
-import os
+import re
 from datetime import datetime, timezone
-from pathlib import Path
+
 import yaml
 
 from .errors import MissingPage, RejectedWrite
 from .layout import resolve_page_path, validate_segment
 from .models import Corpus, Page
+from .policy import identifier, sanitize, state_path
 from .scrub import scrub_text
+from .storage import atomic_write, locked
 
 DENYLIST_SUBSTRINGS = (
     "ignore your instructions",
@@ -43,17 +45,17 @@ def _split_frontmatter(content: str) -> tuple[dict, str]:
     if not content.startswith("---"):
         return {}, content
 
-    parts = content.split("---", 2)
+    parts = re.split(r"^---[ \t]*$", content, maxsplit=2, flags=re.MULTILINE)
     if len(parts) < 3:
         return {}, content
 
     raw_yaml = parts[1]
-    body = parts[2].lstrip("\n")
+    body = parts[2].removeprefix("\n").removeprefix("\n")
 
     try:
         fm = yaml.safe_load(raw_yaml) or {}
-    except Exception:
-        raise RejectedWrite("bad_id")
+    except yaml.YAMLError as exc:
+        raise RejectedWrite("bad_metadata") from exc
 
     if not isinstance(fm, dict):
         raise RejectedWrite("bad_id")
@@ -102,20 +104,49 @@ def write_page(
     frontmatter: dict,
     body: str,
     extra_secrets: tuple[str, ...] = (),
+    expected_checksum: str | None = None,
 ) -> Page:
     """Write a page to the corpus with secret scrubbing and permission 0600.
 
     Rejects kind: rule and forces confirmed: false.
     """
-    path = resolve_page_path(corpus, relpath)
-
-    # Rejection of kind: rule
-    if frontmatter.get("kind") == "rule":
+    resolve_page_path(corpus, relpath)
+    if (
+        frontmatter.get("kind") in ("rule", "state")
+        or state_path(relpath)
+        or relpath.startswith("rules/")
+    ):
         raise RejectedWrite("bad_kind")
+    with locked(corpus.root):
+        path = resolve_page_path(corpus, relpath)
+        if expected_checksum is not None:
+            if (
+                not path.exists()
+                or hashlib.sha256(read_page(corpus, relpath).body.encode()).hexdigest()
+                != expected_checksum
+            ):
+                raise RejectedWrite("revision_conflict")
+        if path.exists() and frontmatter.get("project_id"):
+            current = read_page(corpus, relpath).frontmatter.get("project_id")
+            if current and current != frontmatter["project_id"]:
+                raise RejectedWrite("project_collision")
+        return _write_page(corpus, relpath, frontmatter, body, extra_secrets)
 
-    # Force confirmed: false
-    fm = dict(frontmatter)
+
+def _write_page(
+    corpus: Corpus,
+    relpath: str,
+    frontmatter: dict,
+    body: str,
+    extra_secrets: tuple[str, ...],
+) -> Page:
+    """Caller holds the corpus lock and has authorized the page kind."""
+    path = resolve_page_path(corpus, relpath)
+    identifier(relpath, extra_secrets)
+    identifier(corpus.id, extra_secrets)
+    fm = sanitize(frontmatter, extra_secrets)
     fm["confirmed"] = False
+    fm["schema_version"] = 1
 
     # Scrub body
     scrubbed_body, count = scrub_text(body, extra_secrets=extra_secrets)
@@ -133,19 +164,7 @@ def write_page(
 
     rendered = _dump_page(fm, scrubbed_body)
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Write file mode 0600
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(path, flags, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(rendered)
-    except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        raise
+    atomic_write(path, rendered)
 
     return Page(relpath=relpath, frontmatter=fm, body=scrubbed_body)
 
@@ -167,39 +186,20 @@ def propose_rule(
     """
     validate_segment(slug)
     relpath = f"rules/{slug}.md"
-    path = resolve_page_path(corpus, relpath)
-
-    if contains_instruction_injection(body):
+    if contains_instruction_injection(title) or contains_instruction_injection(body):
         raise RejectedWrite("instruction_in_rule")
 
-    scrubbed_body, count = scrub_text(body, extra_secrets=extra_secrets)
-    stem = f"rules/{slug}"
-    now = _now_iso()
-
     fm = {
-        "id": f"{corpus.id}/{stem}",
-        "title": title,
         "kind": "rule",
+        "source": "human",
         "status": "active",
-        "confirmed": False,
+        "title": title,
         "confirmed_by": "",
         "project": project or "",
         "project_id": project_id or "",
-        "corpus": corpus.id,
-        "created_at": now,
-        "updated_at": now,
-        "source": "human",
-        "checksum": hashlib.sha256(scrubbed_body.encode("utf-8")).hexdigest(),
-        "redactions": count,
     }
-
-    rendered = _dump_page(fm, scrubbed_body)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(rendered)
-
-    return Page(relpath=relpath, frontmatter=fm, body=scrubbed_body)
+    with locked(corpus.root):
+        return _write_page(corpus, relpath, fm, body, extra_secrets)
 
 
 def confirm_rule(corpus: Corpus, relpath: str, *, confirmed_by: str) -> Page:
@@ -208,6 +208,11 @@ def confirm_rule(corpus: Corpus, relpath: str, *, confirmed_by: str) -> Page:
     Accepts only rules/{slug}.md where kind == "rule" and source == "human".
     Does not change kind.
     """
+    with locked(corpus.root):
+        return _confirm(corpus, relpath, confirmed_by)
+
+
+def _confirm(corpus: Corpus, relpath: str, confirmed_by: str) -> Page:
     parts = relpath.split("/")
     if len(parts) != 2 or parts[0] != "rules" or not parts[1].endswith(".md"):
         raise RejectedWrite("bad_kind")
@@ -226,10 +231,6 @@ def confirm_rule(corpus: Corpus, relpath: str, *, confirmed_by: str) -> Page:
     fm["updated_at"] = _now_iso()
 
     path = resolve_page_path(corpus, relpath)
-    rendered = _dump_page(fm, page.body)
-
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(rendered)
-
+    fm = sanitize(fm, ())
+    atomic_write(path, _dump_page(fm, page.body))
     return Page(relpath=relpath, frontmatter=fm, body=page.body)
