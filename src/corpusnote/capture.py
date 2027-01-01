@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from .layout import slugify_project
+from uuid import uuid4
+
+from .layout import slugify_project, validate_segment
 from .models import Capture, Corpus, Page
 from .pages import write_page
+from .policy import identifier
 from .scrub import scrub_text
 
 
@@ -20,6 +23,8 @@ def capture(
     - Note page: projects/{slug}/notes/{session_id}.md (under 800-token / 3200-char floor).
     - Handoff page: handoffs/{session_id}.md (capped at 16,000 characters).
     """
+    validate_segment(item.session_id)
+    identifier(item.project or "", extra_secrets)
     scrubbed_goal, _ = scrub_text(item.goal, extra_secrets)
     scrubbed_summary, _ = scrub_text(item.output_summary, extra_secrets)
 
@@ -28,7 +33,7 @@ def capture(
 
     # Floor limit is 3200 characters (~800 tokens). Leave margin for header and frontmatter.
     avail_note_chars = max(0, 3000 - len(note_header))
-    note_body = note_header + scrubbed_summary[:avail_note_chars]
+    note_body = note_header[:3000] + scrubbed_summary[:avail_note_chars]
 
     proj_slug = slugify_project(item.project) if item.project else "unassigned"
     note_relpath = f"projects/{proj_slug}/notes/{item.session_id}.md"
@@ -56,7 +61,7 @@ def capture(
     # Handoff page: capped at 16,000 characters
     handoff_header = f"Goal: {scrubbed_goal}\n{v_line}\n\nSummary:\n"
     avail_handoff_chars = max(0, 16000 - len(handoff_header))
-    handoff_body = handoff_header + scrubbed_summary[:avail_handoff_chars]
+    handoff_body = handoff_header[:16000] + scrubbed_summary[:avail_handoff_chars]
 
     handoff_relpath = f"handoffs/{item.session_id}.md"
     handoff_fm = {
@@ -92,7 +97,11 @@ def ingest_text(
     extra_secrets: tuple[str, ...] = (),
 ) -> Page:
     """Ingest utf-8 markdown or text as an upload note in the corpus."""
+    title, redactions = scrub_text(title, extra_secrets)
     slug = slugify_project(title)
+    if redactions:
+        # Different secrets can produce identical titles. Keep their uploads separate.
+        slug = f"{slug[:47]}-{uuid4().hex}"
     relpath = f"uploads/{slug}.md"
 
     fm = {

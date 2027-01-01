@@ -2,26 +2,28 @@
 
 from __future__ import annotations
 
-import hashlib
-import os
 import re
 from pathlib import Path
 
 from .errors import RejectedWrite
-from .models import Corpus, CorpusId
+from .models import Corpus
 
 _SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,80}$")
 
 
 def validate_segment(segment: str) -> None:
     """Validate a single path segment."""
-    if not segment or not _SEGMENT_RE.match(segment) or segment.startswith("."):
+    if not segment or not _SEGMENT_RE.fullmatch(segment) or segment.startswith("."):
         raise RejectedWrite("bad_id")
 
 
 def validate_corpus_id(corpus_id: str) -> None:
     """Validate corpus ID (matches single path segment regex)."""
-    if not corpus_id or not _SEGMENT_RE.match(corpus_id) or corpus_id.startswith("."):
+    if (
+        not corpus_id
+        or not _SEGMENT_RE.fullmatch(corpus_id)
+        or corpus_id.startswith(".")
+    ):
         raise RejectedWrite("bad_id")
 
 
@@ -32,7 +34,7 @@ def validate_relpath(relpath: str) -> list[str]:
 
     # Normalize forward slashes
     parts = Path(relpath).parts
-    if not parts:
+    if not parts or "/".join(parts) != relpath:
         raise RejectedWrite("bad_id")
 
     for part in parts:
@@ -40,40 +42,40 @@ def validate_relpath(relpath: str) -> list[str]:
             raise RejectedWrite("path_escape")
         # If it ends with .md, validate the stem
         stem = part[:-3] if part.endswith(".md") else part
-        if not stem or not _SEGMENT_RE.match(stem) or stem.startswith("."):
+        if not stem or not _SEGMENT_RE.fullmatch(stem) or stem.startswith("."):
             raise RejectedWrite("bad_id")
 
     return list(parts)
 
 
-def resolve_page_path(corpus: Corpus, relpath: str, *, must_exist: bool = False) -> Path:
-    """Resolve and enforce path jail under corpus.root."""
-    validate_relpath(relpath)
-    root = corpus.root.resolve()
+def corpus_root(parent: Path, name: str) -> Path:
+    validate_corpus_id(name)
+    root = parent / name
+    if root.is_symlink():
+        raise RejectedWrite("symlink_escape")
+    return root
 
-    target = (corpus.root / relpath)
 
-    # Check symlinks resolving outside root first
-    if target.is_symlink():
-        try:
-            real_target = Path(os.path.realpath(target)).resolve()
-            real_target.relative_to(root)
-        except ValueError:
+def page_path(root: Path, relpath: str) -> Path:
+    parts = validate_relpath(relpath)
+    if root.is_symlink():
+        raise RejectedWrite("symlink_escape")
+    path = root
+    for part in parts:
+        path /= part
+        if path.is_symlink():
             raise RejectedWrite("symlink_escape")
+    return path
 
-    # Check lexical path components
-    try:
-        resolved = target.resolve()
-    except OSError:
-        raise RejectedWrite("path_escape")
 
-    # Check that resolved stays under root
-    try:
-        resolved.relative_to(root)
-    except ValueError:
-        raise RejectedWrite("path_escape")
-
-    return target
+def resolve_page_path(
+    corpus: Corpus, relpath: str, *, must_exist: bool = False
+) -> Path:
+    """Resolve and enforce path jail under corpus.root."""
+    path = page_path(corpus.root, relpath)
+    if must_exist and not path.is_file():
+        raise RejectedWrite("missing_page")
+    return path
 
 
 def slugify_project(name: str) -> str:
@@ -84,7 +86,7 @@ def slugify_project(name: str) -> str:
     """
     if not name:
         return "project"
-    cleaned = re.sub(r"[^a-z0-9._-]+", "-", name.lower()).strip("-")
+    cleaned = re.sub(r"[^a-z0-9._-]+", "-", name.lower()).strip("-._")
     cleaned = re.sub(r"-+", "-", cleaned)
     if not cleaned:
         cleaned = "project"
@@ -99,21 +101,13 @@ def open_corpus(
     qmd_config: Path,
     qmd_cache: Path,
 ) -> Corpus:
-    """Open or initialize a corpus.
-
-    open_corpus creates the markdown directory only when that live path is absent.
-    It does not recreate a directory that was quarantined.
-    """
-    validate_corpus_id(corpus_id)
-
-    root = (markdown_root / corpus_id)
-    config_dir = (qmd_config / corpus_id)
-    cache_dir = (qmd_cache / corpus_id)
-
-    if not root.exists():
-        root.mkdir(parents=True, mode=0o700, exist_ok=True)
-    config_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    cache_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    """Open or initialize the three directories below trusted parent roots."""
+    root, config_dir, cache_dir = (
+        corpus_root(parent, corpus_id)
+        for parent in (markdown_root, qmd_config, qmd_cache)
+    )
+    for directory in (root, config_dir, cache_dir):
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     return Corpus(
         id=corpus_id,

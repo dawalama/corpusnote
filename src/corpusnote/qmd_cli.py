@@ -9,15 +9,17 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from .errors import SearchUnavailable
+from .errors import CorpusNoteError, SearchUnavailable
 from .models import Corpus, SearchHit
+from .pages import read_page
+from .policy import visible
 from .scrub import scrub_text
+from .storage import atomic_write
 
 _FORBIDDEN_COMMANDS = {"query", "embed", "vsearch", "mcp", "collection", "ls"}
 _FORBIDDEN_CONFIG_KEYS = {"update", "models", "global_context"}
@@ -90,27 +92,22 @@ def _check_config_dict(data: Any, corpus: Corpus) -> None:
         raise SearchUnavailable("qmd_refused")
 
 
+def _check_dirs(corpus: Corpus):
+    if any(p.is_symlink() for p in (corpus.root, corpus.qmd_cache, corpus.qmd_config)):
+        raise SearchUnavailable("qmd_refused")
+
+
 def write_and_verify_index_config(corpus: Corpus) -> Path:
     """Atomically rewrite index.yml from canonical template and verify before spawning."""
+    _check_dirs(corpus)
     corpus.qmd_config.mkdir(parents=True, exist_ok=True)
     target_file = corpus.qmd_config / "index.yml"
     rendered = _render_index_yaml(corpus)
 
-    # Write temp file and atomically rename
-    tmp_fd, tmp_path_str = tempfile.mkstemp(dir=corpus.qmd_config, prefix="index_", suffix=".tmp")
     try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-            f.write(rendered)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path_str, target_file)
-    except Exception as e:
-        if os.path.exists(tmp_path_str):
-            try:
-                os.unlink(tmp_path_str)
-            except OSError:
-                pass
-        raise SearchUnavailable(f"config_write_failed: {e}") from e
+        atomic_write(target_file, rendered)
+    except OSError as exc:
+        raise SearchUnavailable("config_write_failed") from exc
 
     # Read back and verify
     verify_index_config(corpus)
@@ -120,6 +117,9 @@ def write_and_verify_index_config(corpus: Corpus) -> Path:
 def verify_index_config(corpus: Corpus) -> None:
     """Verify that existing index.yml contains only the single collection and no forbidden keys."""
     target_file = corpus.qmd_config / "index.yml"
+    _check_dirs(corpus)
+    if target_file.is_symlink():
+        raise SearchUnavailable("qmd_refused")
     if not target_file.exists():
         write_and_verify_index_config(corpus)
         return
@@ -133,7 +133,9 @@ def verify_index_config(corpus: Corpus) -> None:
     _check_config_dict(data, corpus)
 
 
-def parse_qmd_search_json(raw_json: str, corpus: Corpus, *, include_handoffs: bool = False) -> list[SearchHit]:
+def parse_qmd_search_json(
+    raw_json: str, corpus: Corpus, *, include_handoffs: bool = False
+) -> list[SearchHit]:
     """Parse JSON output from qmd search.
 
     Accepts list of hits or a dict with hits/results/items.
@@ -172,20 +174,24 @@ def parse_qmd_search_json(raw_json: str, corpus: Corpus, *, include_handoffs: bo
         clean_path = raw_path.strip()
         prefix = f"qmd://{corpus.id}/"
         if clean_path.startswith(prefix):
-            clean_path = clean_path[len(prefix):]
+            clean_path = clean_path[len(prefix) :]
         elif clean_path.startswith("qmd://"):
-            clean_path = clean_path[6:]
+            continue
 
         # Resolve path
         p = Path(clean_path)
-        resolved = p.resolve() if p.is_absolute() else (corpus.root / clean_path).resolve()
+        resolved = (
+            p.resolve() if p.is_absolute() else (corpus.root / clean_path).resolve()
+        )
         if not resolved.is_relative_to(root_resolved):
             continue
         if not resolved.is_file():
             continue
 
         relpath = resolved.relative_to(root_resolved).as_posix()
-        if not include_handoffs and (relpath.startswith("handoffs/") or relpath.startswith("inbox/")):
+        if not include_handoffs and (
+            relpath.startswith("handoffs/") or relpath.startswith("inbox/")
+        ):
             continue
 
         try:
@@ -193,7 +199,13 @@ def parse_qmd_search_json(raw_json: str, corpus: Corpus, *, include_handoffs: bo
         except (ValueError, TypeError):
             score = 1.0
 
-        title = item.get("title") or Path(relpath).stem
+        try:
+            page = read_page(corpus, relpath)
+        except (CorpusNoteError, UnicodeError):
+            continue
+        if not visible(page.frontmatter):
+            continue
+        title = page.frontmatter.get("title") or item.get("title") or Path(relpath).stem
         hits.append(SearchHit(relpath=relpath, title=title, score=score))
 
     return hits
@@ -287,4 +299,3 @@ def qmd_update(
 
 # Alias update_index as specified in the plan
 update_index = qmd_update
-

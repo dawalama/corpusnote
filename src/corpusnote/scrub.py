@@ -38,7 +38,7 @@ def scrub_text(text: str, extra_secrets: tuple[str, ...] = ()) -> tuple[str, int
 
     # 1. Exact string matches from extra_secrets (longest first)
     valid_secrets = sorted(
-        {s for s in extra_secrets if isinstance(s, str) and len(s) >= 8},
+        {s for s in extra_secrets if isinstance(s, str) and s},
         key=len,
         reverse=True,
     )
